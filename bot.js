@@ -1,26 +1,23 @@
-import dotenv from "dotenv";
+import "dotenv/config";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
 import TelegramBot from "node-telegram-bot-api";
 import User from "./src/models/User.js";
 import connectDB from "./src/db/db.connect.js";
-import { findNearbyHospitals } from './src/api/places.js';
-import { getAIResponse, analyzeImageWithGemini } from "./src/services/AI.services.js";
-import { SpeechClient } from '@google-cloud/speech';
+import { findNearbyHospitals } from "./src/api/places.js";
+import { getAIResponse, analyzeImage, transcribeVoice } from "./src/services/AI.services.js";
 
-
-connectDB();
-dotenv.config();
-
-const token = process.env.BOT_TOKEN;
-
-if (!token) {
-    console.error("Bot token not found!!!");
+const { BOT_TOKEN, SARVAM_API_KEY, MONGODB_URI, RENDER_EXTERNAL_URL, TELEGRAM_WEBHOOK_SECRET } = process.env;
+if (!BOT_TOKEN || !SARVAM_API_KEY || !MONGODB_URI || (RENDER_EXTERNAL_URL && !TELEGRAM_WEBHOOK_SECRET)) {
+    console.error("Set BOT_TOKEN, SARVAM_API_KEY, MONGODB_URI, and TELEGRAM_WEBHOOK_SECRET on Render.");
     process.exit(1);
 }
 
-const bot = new TelegramBot(token, { polling: true });
+await connectDB();
+const bot = new TelegramBot(BOT_TOKEN);
 
 //jb message aaye toh 
-bot.on('message', async (msg) => {
+bot.on('text', async (msg) => {
     if (!msg.text) {
         return;
     }
@@ -143,38 +140,13 @@ bot.on('voice', async (msg) => {
     const userId = msg.from.id;
 
     try {
-        // 1. Let the user know you're processing their request
-        bot.sendMessage(chatId, 'Processing your voice message...');
-
-        // 2. Get the file ID and create a readable stream
-        const fileId = msg.voice.file_id;
-        const fileStream = bot.getFileStream(fileId);
-
-        // 3. Set up the Google Speech-to-Text client
-        const speechClient = new SpeechClient();
-
-        const audio = {
-            content: (await streamToBuffer(fileStream)).toString('base64'),
-        };
-
-        const config = {
-            // Telegram voice notes are often in OGG_OPUS format.
-            // Adjust if you encounter issues.
-            encoding: 'OGG_OPUS',
-            sampleRateHertz: 48000,
-            languageCode: ['hi-IN', 'mr-IN'],
-        };
-
-        const request = {
-            audio: audio,
-            config: config,
-        };
-
-        // 4. Call the API to transcribe the audio
-        const [response] = await speechClient.recognize(request);
-        const transcription = response.results
-            .map(result => result.alternatives[0].transcript)
-            .join('\n');
+        if (msg.voice.duration > 30) {
+            await bot.sendMessage(chatId, 'Please send a voice message of 30 seconds or less.');
+            return;
+        }
+        await bot.sendMessage(chatId, 'Processing your voice message...');
+        const audio = await streamToBuffer(bot.getFileStream(msg.voice.file_id));
+        const transcription = await transcribeVoice(audio);
 
         if (!transcription) {
             bot.sendMessage(chatId, "Sorry, I couldn't understand the audio. Please try speaking more clearly.");
@@ -221,11 +193,9 @@ bot.on('photo', async (msg) => {
         // 3. Convert the stream to a buffer
         const buffer = await streamToBuffer(fileStream);
 
-        // 4. Send the buffer to the Gemini API for analysis
         const user = await User.findOne({ telegramId: userId });
 
-        // We'll create a helper function similar to getAIResponse but for images
-        const botResponse = await analyzeImageWithGemini(user?.conversationHistory || [], buffer);
+        const botResponse = await analyzeImage(user?.conversationHistory || [], buffer, msg.caption);
 
         // 5. Update conversation history and send response
         if (user) {
@@ -253,4 +223,59 @@ function streamToBuffer(stream) {
         stream.on('end', () => resolve(Buffer.concat(chunks)));
         stream.on('error', reject);
     });
+}
+
+
+if (RENDER_EXTERNAL_URL) {
+    const secret = createHash("sha256").update(TELEGRAM_WEBHOOK_SECRET).digest("hex");
+    const expectedSecret = Buffer.from(secret);
+    const webhookPath = "/telegram/webhook";
+
+    const server = createServer(async (req, res) => {
+        if (req.method === "GET" && req.url === "/health") {
+            res.writeHead(200).end("OK");
+            return;
+        }
+        if (req.method !== "POST" || req.url !== webhookPath) {
+            res.writeHead(404).end();
+            return;
+        }
+
+        const suppliedSecret = Buffer.from(req.headers["x-telegram-bot-api-secret-token"] || "");
+        if (suppliedSecret.length !== expectedSecret.length || !timingSafeEqual(suppliedSecret, expectedSecret)) {
+            res.writeHead(403).end();
+            return;
+        }
+
+        try {
+            let body = "";
+            req.setEncoding("utf8");
+            for await (const chunk of req) {
+                body += chunk;
+                if (body.length > 256_000) {
+                    res.writeHead(413).end();
+                    return;
+                }
+            }
+            bot.processUpdate(JSON.parse(body));
+            res.writeHead(200).end();
+        } catch {
+            res.writeHead(400).end();
+        }
+    });
+
+    server.listen(Number(process.env.PORT || 10000), "0.0.0.0");
+    try {
+        await bot.setWebHook(new URL(webhookPath, RENDER_EXTERNAL_URL).href, {
+            secret_token: secret,
+            allowed_updates: ["message"],
+        });
+        console.log("Telegram webhook registered");
+    } catch (error) {
+        console.error("Telegram webhook registration failed:", error.code);
+        process.exit(1);
+    }
+} else {
+    bot.on("polling_error", error => console.error("Telegram polling error:", error.code));
+    void bot.startPolling();
 }
